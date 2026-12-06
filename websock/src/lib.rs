@@ -6,7 +6,12 @@
 
 pub use websock_proto::*;
 
-#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+#[cfg(target_os = "wasi")]
+compile_error!(
+    "The WebAssembly transport requires a browser WebSocket implementation. WASI is unsupported."
+);
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tungstenite.rs"]
 mod websocket;
 
@@ -14,4 +19,5 @@ mod websocket;
 #[path = "wasm.rs"]
 mod websocket;
 
+#[cfg(not(target_os = "wasi"))]
 pub use websocket::*;

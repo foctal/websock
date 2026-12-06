@@ -21,6 +21,4 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3" }
-futures-core = { version = "0.3" }
-futures-sink = { version = "0.3" }
 tokio-util = { version = "0.7" }

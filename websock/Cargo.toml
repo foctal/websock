@@ -17,17 +17,16 @@ websock-proto = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 websock-tungstenite = { workspace = true }
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(all(target_arch = "wasm32", not(target_os = "wasi")))'.dependencies]
 websock-wasm = { workspace = true }
 
-[dev-dependencies]
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "signal", "macros"] }
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 futures-util = { version = "0.3" }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-ring = "0.17"
 rustls = { version = "0.23.45", default-features = false, features = ["logging", "std"] }
 url = "2"
 

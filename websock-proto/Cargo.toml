@@ -14,5 +14,3 @@ license = "MIT"
 [dependencies]
 bytes = { workspace = true }
 thiserror = "2"
-futures-core = { version = "0.3" }
-futures-sink = { version = "0.3" }
