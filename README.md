@@ -27,9 +27,9 @@ cargo run -p websock --example echo-server
 cargo run -p websock --example echo-client -- --url ws://127.0.0.1:9001
 ```
 
-[API documentation](https://docs.rs/websock) ·
-[Native examples](https://github.com/foctal/websock/tree/main/websock/examples) ·
-[Browser demo](https://github.com/foctal/websock/tree/main/websock-wasm-demo)
+- [API documentation](https://docs.rs/websock) 
+- [Native examples](https://github.com/foctal/websock/tree/main/websock/examples) 
+- [Browser demo](https://github.com/foctal/websock/tree/main/websock-wasm-demo)
 
 ## Transports
 
@@ -55,9 +55,9 @@ streams over a single WebSocket. Both endpoints must negotiate
 `websock-mux-1`. Session `Limits` control stream counts, queues, batching,
 and per-stream flow control.
 
-[Multiplexing API](https://docs.rs/websock-mux) ·
-[Wire protocol](https://github.com/foctal/websock/blob/main/docs/mux-protocol.md) ·
-[Mux examples](https://github.com/foctal/websock/tree/main/websock-mux/examples)
+- [Multiplexing API](https://docs.rs/websock-mux)
+- [Wire protocol](https://github.com/foctal/websock/blob/main/docs/mux-protocol.md) 
+- [Mux examples](https://github.com/foctal/websock/tree/main/websock-mux/examples)
 
 ## Upgrading from 0.6
 
