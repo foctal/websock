@@ -105,15 +105,20 @@ async fn connect_socket(ws: web_sys::WebSocket, opts: ConnectOptions) -> Result<
         Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
             let data = e.data();
 
-            if let Some(s) = data.as_string() {
-                if s.len() > max_message_size {
+            if data.is_string() {
+                // UTF-8 needs at least one byte per UTF-16 code unit.
+                let text: js_sys::JsString = data.unchecked_into();
+                let message = (text.length() as usize <= max_message_size)
+                    .then(|| String::from(text))
+                    .filter(|s| s.len() <= max_message_size);
+                let Some(s) = message else {
                     let _ = tx_msg.try_send(Err(Error::Protocol(
                         "websocket message exceeds max_message_size".into(),
                     )));
                     tx_msg.close_channel();
                     let _ = ws_onmessage.close();
                     return;
-                }
+                };
                 if tx_msg.try_send(Ok(Message::Text(s))).is_err() {
                     tx_msg.close_channel();
                     let _ = ws_onmessage.close();
@@ -304,8 +309,13 @@ pub(crate) fn check_send_capacity(
     message_len: usize,
     max_write_buffer_size: usize,
 ) -> Result<()> {
+    if ws.ready_state() != web_sys::WebSocket::OPEN {
+        return Err(Error::Closed);
+    }
     let buffered = usize::try_from(ws.buffered_amount()).unwrap_or(usize::MAX);
-    if buffered.saturating_add(message_len) > max_write_buffer_size {
+    if message_len > max_write_buffer_size.saturating_sub(buffered)
+        || buffered > max_write_buffer_size
+    {
         return Err(Error::Other("websocket write buffer limit exceeded".into()));
     }
     Ok(())

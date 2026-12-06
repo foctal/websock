@@ -71,3 +71,22 @@ async fn dropping_one_split_half_keeps_the_other_half_alive() {
         Message::Text("still-open".into())
     );
 }
+
+#[wasm_bindgen_test(async)]
+async fn closed_socket_rejects_writes_through_both_apis() {
+    use futures_util::SinkExt;
+    let mut conn = websock_wasm::connect("ws://127.0.0.1:32123/", Default::default())
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert!(matches!(
+        conn.send(Message::Text("closed".into())).await,
+        Err(Error::Closed)
+    ));
+    let (mut sink, mut stream) = websock_wasm::stream::split(conn);
+    assert!(matches!(
+        sink.send(Message::Text("closed".into())).await,
+        Err(Error::Closed)
+    ));
+    assert!(stream.next().await.is_none());
+}

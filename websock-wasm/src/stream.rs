@@ -44,7 +44,7 @@ impl Sink<Message> for ConnectionSink {
         _cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
         let this = self.get_mut();
-        if this.closed {
+        if this.closed || this.ws.ready_state() != web_sys::WebSocket::OPEN {
             return Poll::Ready(Err(Error::Closed));
         }
         Poll::Ready(Ok(()))
@@ -52,7 +52,7 @@ impl Sink<Message> for ConnectionSink {
 
     fn start_send(self: Pin<&mut Self>, item: Message) -> std::result::Result<(), Self::Error> {
         let this = self.get_mut();
-        if this.closed {
+        if this.closed || this.ws.ready_state() != web_sys::WebSocket::OPEN {
             return Err(Error::Closed);
         }
         match item {
@@ -168,7 +168,7 @@ impl Drop for ConnectionStream {
 
 /// Split a connection into sink and stream halves.
 pub fn split(mut conn: Connection) -> (ConnectionSink, ConnectionStream) {
-    let rx = conn.rx.take().expect("connection already split");
+    let rx = conn.rx.take().unwrap_or_else(|| mpsc::channel(1).1);
 
     let onmessage = conn._onmessage.take().expect("missing onmessage");
     let onerror = conn._onerror.take().expect("missing onerror");

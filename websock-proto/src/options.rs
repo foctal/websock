@@ -9,9 +9,9 @@ pub struct WebSocketLimits {
     ///
     /// Browsers do not expose individual frames, so this limit is native-only.
     pub max_frame_size: usize,
-    /// Maximum native transport write-buffer size in bytes.
+    /// Maximum transport write-buffer size in bytes.
     ///
-    /// Browsers manage their own write buffers and ignore this value.
+    /// Browser sends check the payload size plus the bytes already queued by the browser.
     pub max_write_buffer_size: usize,
 }
 
@@ -58,7 +58,7 @@ pub struct ConnectOptions {
     /// Requested subprotocols (e.g. "json", "cbor").
     pub protocols: Vec<String>,
 
-    /// Additional headers (native only). Browser WebSockets typically ignore these by design.
+    /// Additional headers (native only). The browser WebSocket API cannot set request headers and ignores this field.
     pub headers: Vec<(String, String)>,
 
     /// Resource limits for the WebSocket transport.
