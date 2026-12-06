@@ -74,9 +74,6 @@ fn build_client(url: &Url, args: &Args) -> anyhow::Result<Client> {
         return Ok(ClientBuilder::new().build());
     }
 
-    // From here: wss:// with TLS enabled.
-    let is_local = is_localhost_url(url);
-
     let tls_cfg: ClientConfig = if args.tls_disable_verify {
         tracing::warn!("disabling TLS certificate verification");
         TlsClientConfigBuilder::new_insecure()?.build()
@@ -86,19 +83,10 @@ fn build_client(url: &Url, args: &Args) -> anyhow::Result<Client> {
 
         let mut roots = RootCertStore::empty();
         for c in certs {
-            let _ = roots.add(c);
+            roots.add(c)?;
         }
 
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth()
-    } else if is_local {
-        tracing::warn!(
-            "no --tls-cert provided and target looks local ({}); \
-             using insecure mode for quick testing (equivalent to --tls-disable-verify)",
-            url
-        );
-        TlsClientConfigBuilder::new_insecure()?.build()
+        TlsClientConfigBuilder::new_with_roots(roots)?.build()
     } else {
         TlsClientConfigBuilder::new_with_native_certs()?.build()
     };
@@ -107,13 +95,4 @@ fn build_client(url: &Url, args: &Args) -> anyhow::Result<Client> {
         .with_tls_config(tls_cfg)
         .with_default_alpn()
         .build())
-}
-
-/// Determine whether a URL points to a loopback host.
-fn is_localhost_url(url: &Url) -> bool {
-    match url.host_str() {
-        Some("localhost") => true,
-        Some(host) => host == "127.0.0.1" || host == "::1",
-        None => false,
-    }
 }

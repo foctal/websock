@@ -44,3 +44,53 @@ async fn batch_boundary_preserves_the_dequeued_next_frame() {
     assert_eq!(actual, expected);
     session.shutdown().await.unwrap();
 }
+
+#[wasm_bindgen_test]
+fn frame_lengths_must_fit_the_containing_message_on_wasm32() {
+    use bytes::BytesMut;
+    use websock_mux_proto::{Frame, FrameDecodeError, VarInt};
+    for header in [&[2_u8, 0, 0][..], &[5, 0]] {
+        let mut frame = BytesMut::from(header);
+        VarInt::from_u64(1_u64 << 32).unwrap().encode(&mut frame);
+        assert!(matches!(
+            Frame::decode(&mut frame),
+            Err(FrameDecodeError::UnexpectedEnd)
+        ));
+    }
+}
+
+#[wasm_bindgen_test(async)]
+async fn alternate_negotiated_protocol_is_rejected() {
+    let client = websock_wasm_mux::ClientBuilder::new()
+        .with_options(websock_proto::ConnectOptions {
+            protocols: vec!["other".into()],
+            ..Default::default()
+        })
+        .build();
+    assert!(matches!(
+        client.connect("ws://127.0.0.1:32123/other-protocol").await,
+        Err(websock_proto::Error::Protocol(_))
+    ));
+}
+
+#[wasm_bindgen_test(async)]
+async fn native_echo_peer_propagates_a_reset_without_closing_the_session() {
+    let client = websock_wasm_mux::ClientBuilder::new().build();
+    let session = client.connect("ws://127.0.0.1:32124").await.unwrap();
+    let (send, mut recv) = session.open_bi().unwrap();
+    send.write_all(b"abc").await.unwrap();
+    send.reset(42).await.unwrap();
+    let mut prefix = Vec::new();
+    loop {
+        match recv.read_chunk(1).await {
+            Ok(Some(chunk)) => prefix.extend_from_slice(&chunk),
+            Err(websock_proto::Error::StreamReset(42)) => break,
+            other => panic!("expected echoed bytes or reset: {other:?}"),
+        }
+    }
+    assert_eq!(prefix, b"abc");
+    let (send, mut recv) = session.open_bi().unwrap();
+    send.finish().await.unwrap();
+    assert!(recv.read_chunk(1).await.unwrap().is_none());
+    session.shutdown().await.unwrap();
+}

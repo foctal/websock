@@ -22,10 +22,6 @@ fn negotiated_protocol(resp: &http::Response<Option<Vec<u8>>>) -> Option<&str> {
         .map(|s| s.trim())
 }
 
-fn is_protocol_ok(p: &str) -> bool {
-    p.eq_ignore_ascii_case(SUBPROTOCOL)
-}
-
 fn validate_client_protocols(opts: &websock_proto::ConnectOptions) -> Result<()> {
     for p in &opts.protocols {
         tungstenite::http::HeaderValue::from_str(p)
@@ -35,13 +31,16 @@ fn validate_client_protocols(opts: &websock_proto::ConnectOptions) -> Result<()>
 }
 
 #[derive(Debug, Clone)]
+/// A reusable native mux client.
 pub struct Client {
     pub(crate) opts: websock_proto::ConnectOptions,
     pub(crate) tls: Option<Arc<ClientConfig>>,
     pub(crate) limits: Limits,
+    pub(crate) alpn: Option<Vec<Vec<u8>>>,
 }
 
 impl Client {
+    /// Return the WebSocket options used for new sessions.
     pub fn options(&self) -> &websock_proto::ConnectOptions {
         &self.opts
     }
@@ -51,14 +50,14 @@ impl Client {
         self.tls.as_ref()
     }
 
+    /// Connect and negotiate the mux subprotocol.
     pub async fn connect(&self, url: &str) -> Result<Session> {
         self.connect_with_tls(url, self.tls.clone()).await
     }
 
     /// Connect with an explicit TLS configuration.
     ///
-    /// When `tls` is `None`, the default Tokio Tungstenite TLS settings are used
-    /// (and plain `ws://` works as-is).
+    /// A `wss://` connection uses bundled trust anchors when `tls` is `None`.
     pub async fn connect_with_tls(
         &self,
         url: &str,
@@ -86,8 +85,16 @@ impl Client {
             headers.insert(SEC_WEBSOCKET_PROTOCOL, value);
         }
 
-        let connector = tls.map(Connector::Rustls);
-        let config = self.limits.websocket_config();
+        let connector = if tls.is_none() && request.uri().scheme_str() == Some("wss") {
+            let mut config = crate::tls::TlsClientConfigBuilder::new_with_webpki_roots()?.build();
+            if let Some(alpn) = &self.alpn {
+                config.alpn_protocols.clone_from(alpn);
+            }
+            Some(Connector::Rustls(Arc::new(config)))
+        } else {
+            tls.map(Connector::Rustls)
+        };
+        let config = self.limits.websocket_config(self.opts.limits)?;
         let (stream, response) = tokio_tungstenite::connect_async_tls_with_config(
             request,
             Some(config),
@@ -99,7 +106,7 @@ impl Client {
 
         let proto = negotiated_protocol(&response)
             .ok_or_else(|| Error::Protocol("missing SEC_WEBSOCKET_PROTOCOL in response".into()))?;
-        if !is_protocol_ok(proto) {
+        if proto != SUBPROTOCOL {
             return Err(Error::Protocol(format!("subprotocol mismatch: {proto}")));
         }
 

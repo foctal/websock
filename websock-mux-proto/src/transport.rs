@@ -20,7 +20,11 @@ pub trait MuxSendStream {
 
 /// Cross-platform read-side stream contract.
 pub trait MuxRecvStream {
-    /// Read at most `max` bytes from the next chunk.
+    /// Read at most `max` bytes. The maximum must be greater than zero.
+    ///
+    /// After buffered data is drained, FIN returns `Ok(None)`, a peer reset
+    /// returns [`websock_proto::Error::StreamReset`], and session closure before
+    /// FIN returns [`websock_proto::Error::Closed`].
     fn read_chunk<'a>(&'a mut self, max: usize) -> LocalBoxFuture<'a, Result<Option<Bytes>>>;
 
     /// Ask peer to stop sending with an application-defined code.

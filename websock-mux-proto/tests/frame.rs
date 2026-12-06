@@ -4,7 +4,7 @@ use std::io::Cursor;
 use websock_mux_proto::{Frame, FrameDecodeError, StreamDir, StreamId, VarInt};
 
 fn roundtrip(frame: &Frame) {
-    let encoded = frame.encode().freeze();
+    let encoded = frame.encode().unwrap().freeze();
     let mut cur = Cursor::new(encoded);
     let decoded = Frame::decode(&mut cur).unwrap();
     assert_eq!(&decoded, frame);
@@ -69,8 +69,8 @@ fn frame_encoded_len_matches_actual_size() {
         fin: true,
     };
 
-    let encoded = frame.encode();
-    assert_eq!(frame.encoded_len(), encoded.len());
+    let encoded = frame.encode().unwrap();
+    assert_eq!(frame.encoded_len().unwrap(), encoded.len());
 }
 
 #[test]
@@ -140,4 +140,32 @@ fn frame_decode_rejects_non_boolean_fin() {
 
     let error = Frame::decode(&mut Cursor::new(buf.freeze())).unwrap_err();
     assert!(matches!(error, FrameDecodeError::InvalidFin(2)));
+}
+
+#[test]
+fn frame_encoding_rejects_out_of_range_fields() {
+    let id = StreamId(0);
+    let invalid = VarInt::MAX.into_inner() + 1;
+    for frame in [
+        Frame::OpenBi {
+            id: StreamId(invalid),
+        },
+        Frame::ResetStream { id, code: invalid },
+        Frame::StopSending { id, code: invalid },
+        Frame::MaxStreamData { id, max: invalid },
+        Frame::ConnectionClose {
+            code: invalid,
+            reason: String::new(),
+        },
+    ] {
+        assert_eq!(
+            frame.encoded_len(),
+            Err(websock_mux_proto::VarIntBoundsExceeded)
+        );
+        assert_eq!(frame.encode(), Err(websock_mux_proto::VarIntBoundsExceeded));
+    }
+    roundtrip(&Frame::MaxStreamData {
+        id: StreamId(invalid - 1),
+        max: invalid - 1,
+    });
 }

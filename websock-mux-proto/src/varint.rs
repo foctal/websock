@@ -6,7 +6,7 @@
 use std::{convert::TryInto, fmt};
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::io::Cursor;
+use std::io;
 
 use bytes::{Buf, BufMut};
 use thiserror::Error;
@@ -182,28 +182,12 @@ impl VarInt {
 
     /// Read one QUIC variable-length integer from an asynchronous stream.
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn read<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Self, VarIntUnexpectedEnd> {
-        // Eight bytes is the maximum encoded length.
+    pub async fn read<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Self> {
         let mut buf = [0; 8];
-
-        // Read the first byte because it encodes the length tag.
-        stream
-            .read_exact(&mut buf[0..1])
-            .await
-            .map_err(|_| VarIntUnexpectedEnd)?;
-
-        // 0b00 = 1 byte, 0b01 = 2 bytes, 0b10 = 4 bytes, 0b11 = 8 bytes.
+        stream.read_exact(&mut buf[..1]).await?;
         let size = 1 << (buf[0] >> 6);
-        stream
-            .read_exact(&mut buf[1..size])
-            .await
-            .map_err(|_| VarIntUnexpectedEnd)?;
-
-        // Use a cursor to decode from the stack buffer.
-        let mut cursor = Cursor::new(&buf[..size]);
-        let v = VarInt::decode(&mut cursor).unwrap();
-
-        Ok(v)
+        stream.read_exact(&mut buf[1..size]).await?;
+        Ok(Self::decode(&mut &buf[..size]).expect("read the complete varint"))
     }
 
     /// Encode this value into a byte buffer.
@@ -224,23 +208,10 @@ impl VarInt {
 
     #[cfg(not(target_arch = "wasm32"))]
     /// Write this value to an asynchronous stream.
-    pub async fn write<S: AsyncWrite + Unpin>(
-        &self,
-        stream: &mut S,
-    ) -> Result<(), VarIntUnexpectedEnd> {
-        // Keep the temporary buffer on the stack to avoid allocation.
+    pub async fn write<S: AsyncWrite + Unpin>(&self, stream: &mut S) -> io::Result<()> {
         let mut buf = [0u8; 8];
-        let mut cursor: &mut [u8] = &mut buf;
-        self.encode(&mut cursor);
-        let size = 8 - cursor.len();
-
-        let mut cursor = &buf[..size];
-        stream
-            .write_all_buf(&mut cursor)
-            .await
-            .map_err(|_| VarIntUnexpectedEnd)?;
-
-        Ok(())
+        self.encode(&mut &mut buf[..]);
+        stream.write_all(&buf[..self.size()]).await
     }
 }
 

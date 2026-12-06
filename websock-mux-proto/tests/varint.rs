@@ -53,3 +53,20 @@ fn varint_rejects_too_large() {
     let err = VarInt::from_u64(too_large).unwrap_err();
     assert_eq!(err, VarIntBoundsExceeded);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn async_varint_io_preserves_failures() {
+    use std::io::ErrorKind;
+
+    let (mut writer, reader) = tokio::io::duplex(8);
+    drop(reader);
+    assert_eq!(
+        VarInt::MAX.write(&mut writer).await.unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    assert_eq!(
+        VarInt::read(&mut &[0xff][..]).await.unwrap_err().kind(),
+        ErrorKind::UnexpectedEof
+    );
+}
