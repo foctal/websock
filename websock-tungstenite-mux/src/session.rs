@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::{
-    Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard,
+    Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::task::{Context, Poll};
@@ -90,6 +90,20 @@ impl Limits {
         if let Some((name, _)) = non_zero.into_iter().find(|(_, value)| *value == 0) {
             return Err(Error::Protocol(format!("{name} must be greater than zero")));
         }
+        let queue_limit = tokio::sync::Semaphore::MAX_PERMITS;
+        if [
+            self.outbound_queue_len,
+            self.recv_event_queue_len,
+            self.accept_uni_queue_len,
+            self.accept_bi_queue_len,
+        ]
+        .into_iter()
+        .any(|capacity| capacity > queue_limit)
+        {
+            return Err(Error::Protocol(
+                "queue capacity exceeds the channel limit".into(),
+            ));
+        }
         if self.max_stream_data_per_frame > self.max_ws_message_size {
             return Err(Error::Protocol(
                 "max_stream_data_per_frame must not exceed max_ws_message_size".into(),
@@ -120,17 +134,27 @@ impl Limits {
         Ok(())
     }
 
-    pub(crate) fn websocket_config(&self) -> tungstenite::protocol::WebSocketConfig {
-        let buffer_size = self.max_ws_message_size.min(128 * 1024);
-        tungstenite::protocol::WebSocketConfig::default()
-            .read_buffer_size(buffer_size)
-            .write_buffer_size(buffer_size)
-            .max_write_buffer_size(buffer_size.saturating_add(self.max_ws_message_size))
-            .max_message_size(Some(self.max_ws_message_size))
-            .max_frame_size(Some(self.max_ws_message_size))
+    pub(crate) fn websocket_config(
+        &self,
+        transport: websock_proto::WebSocketLimits,
+    ) -> Result<tungstenite::protocol::WebSocketConfig> {
+        transport.validate()?;
+        let message = self.max_ws_message_size.min(transport.max_message_size);
+        let frame = message.min(transport.max_frame_size);
+        let read_buffer = frame.min(128 * 1024);
+        let write_limit = transport
+            .max_write_buffer_size
+            .min(message.saturating_add(read_buffer));
+        Ok(tungstenite::protocol::WebSocketConfig::default()
+            .read_buffer_size(read_buffer)
+            .write_buffer_size(read_buffer.min(write_limit - 1))
+            .max_write_buffer_size(write_limit)
+            .max_message_size(Some(message))
+            .max_frame_size(Some(frame)))
     }
 }
 
+/// A multiplexed WebSocket connection. Dropping its last handle closes the session.
 pub struct Session {
     inner: Arc<SessionInner>,
     accept_uni: Arc<Mutex<mpsc::Receiver<RecvStream>>>,
@@ -169,7 +193,10 @@ impl Session {
         Ok(session)
     }
 
+    /// Open a unidirectional stream for writing.
     pub async fn open_uni(&self) -> Result<SendStream> {
+        // Assign IDs in the same order as their OPEN frames enter the queue.
+        let _open = self.inner.open_lock.lock().await;
         self.inner
             .complete_or_abort(async {
                 let id = self.inner.next_stream_id(StreamDir::Uni)?;
@@ -183,12 +210,21 @@ impl Session {
             .await
     }
 
+    /// Open both directions of a bidirectional stream.
     pub async fn open_bi(&self) -> Result<(SendStream, RecvStream)> {
+        // Assign IDs in the same order as their OPEN frames enter the queue.
+        let _open = self.inner.open_lock.lock().await;
         self.inner
             .complete_or_abort(async {
                 let id = self.inner.next_stream_id(StreamDir::Bi)?;
                 let flow = self.inner.register_send_flow(id, 0).await?;
-                let recv = self.inner.register_recv_stream(id).await;
+                let recv = match self.inner.register_recv_stream(id) {
+                    Ok(recv) => recv,
+                    Err((_, reason)) => {
+                        self.inner.remove_send_flow(id);
+                        return Err(Error::Protocol(reason.into()));
+                    }
+                };
                 if let Err(err) = self.inner.send_frame(Frame::OpenBi { id }).await {
                     self.inner.remove_stream(id).await;
                     self.inner.remove_send_flow(id);
@@ -204,11 +240,13 @@ impl Session {
             .await
     }
 
+    /// Wait for a peer-initiated unidirectional stream.
     pub async fn accept_uni(&self) -> Result<RecvStream> {
         let mut rx = self.accept_uni.lock().await;
         rx.recv().await.ok_or(Error::Closed)
     }
 
+    /// Wait for a peer-initiated bidirectional stream.
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream)> {
         let mut rx = self.accept_bi.lock().await;
         rx.recv().await.ok_or(Error::Closed)
@@ -249,19 +287,48 @@ impl Drop for Session {
 }
 
 struct SendFlowState {
+    handles: AtomicUsize,
     max_data: AtomicU64,
     sent_data: AtomicU64,
     closed: AtomicBool,
-    waker: AtomicWaker,
+    waker: Arc<AtomicWaker>,
+    clone_wakers: StdMutex<Vec<std::sync::Weak<AtomicWaker>>>,
 }
 
 impl SendFlowState {
     fn new(initial_max: u64) -> Self {
         Self {
+            handles: AtomicUsize::new(1),
             max_data: AtomicU64::new(initial_max),
             sent_data: AtomicU64::new(0),
             closed: AtomicBool::new(false),
-            waker: AtomicWaker::new(),
+            waker: Arc::default(),
+            clone_wakers: StdMutex::default(),
+        }
+    }
+
+    fn clone_waker(&self) -> Arc<AtomicWaker> {
+        let waker = Arc::default();
+        let mut clones = self
+            .clone_wakers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clones.retain(|entry| entry.strong_count() > 0);
+        clones.push(Arc::downgrade(&waker));
+        waker
+    }
+
+    fn wake_writers(&self) {
+        self.waker.wake();
+        let clones: Vec<_> = self
+            .clone_wakers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|entry| entry.upgrade())
+            .collect();
+        for waker in clones {
+            waker.wake();
         }
     }
 
@@ -307,7 +374,7 @@ impl SendFlowState {
                 .compare_exchange(current, max, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(_) => {
-                    self.waker.wake();
+                    self.wake_writers();
                     return;
                 }
                 Err(v) => current = v,
@@ -317,7 +384,7 @@ impl SendFlowState {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        self.waker.wake();
+        self.wake_writers();
     }
 
     fn is_closed(&self) -> bool {
@@ -337,6 +404,7 @@ pub struct SendStream {
     operation: Arc<AtomicBool>,
     api_mode: Arc<AtomicU64>,
     flow: Arc<SendFlowState>,
+    waker: Arc<AtomicWaker>,
     outbound_tx: mpsc::Sender<OutboundCmd>,
     outbound: PollSender<OutboundCmd>,
     flush_waiter: Option<oneshot::Receiver<Result<()>>>,
@@ -386,6 +454,7 @@ impl SendStream {
             finished: Arc::new(AtomicBool::new(false)),
             operation: Arc::new(AtomicBool::new(false)),
             api_mode: Arc::new(AtomicU64::new(0)),
+            waker: flow.waker.clone(),
             flow,
             outbound: PollSender::new(outbound_tx.clone()),
             outbound_tx,
@@ -394,10 +463,12 @@ impl SendStream {
         }
     }
 
+    /// Write all bytes, waiting for stream credit as needed.
     pub async fn write(&self, data: &[u8]) -> Result<()> {
         self.write_buf(Bytes::copy_from_slice(data)).await
     }
 
+    /// Write an owned byte buffer, waiting for stream credit as needed.
     pub async fn write_buf(&self, data: Bytes) -> Result<()> {
         let _operation = self.begin_operation(1)?;
         self.session
@@ -415,7 +486,7 @@ impl SendStream {
                         return Err(Error::Protocol("stream frame payload limit is zero".into()));
                     }
                     let grant = poll_fn(|cx| {
-                        self.flow.waker.register(cx.waker());
+                        self.waker.register(cx.waker());
                         let n = self.flow.try_reserve(wanted);
                         if n == 0 {
                             if self.finished.load(Ordering::SeqCst)
@@ -452,10 +523,12 @@ impl SendStream {
             .await
     }
 
+    /// Write the entire slice to the stream.
     pub async fn write_all(&self, data: &[u8]) -> Result<()> {
         self.write(data).await
     }
 
+    /// Queue a FIN after previously written data.
     pub async fn finish(&self) -> Result<()> {
         let _operation = self.begin_operation(1)?;
         self.session
@@ -485,6 +558,7 @@ impl SendStream {
             .await
     }
 
+    /// Terminate the send direction with a mux application error code.
     pub async fn reset(&self, code: u64) -> Result<()> {
         let _operation = self.begin_operation(0)?;
         self.session
@@ -500,6 +574,7 @@ impl SendStream {
             .await
     }
 
+    /// Indicate whether this send direction has closed.
     pub fn closed(&self) -> bool {
         self.finished.load(Ordering::SeqCst) || self.flow.is_closed() || self.session.is_closed()
     }
@@ -507,6 +582,7 @@ impl SendStream {
 
 impl Clone for SendStream {
     fn clone(&self) -> Self {
+        self.flow.handles.fetch_add(1, Ordering::Relaxed);
         Self {
             id: self.id,
             session: self.session.clone(),
@@ -514,6 +590,7 @@ impl Clone for SendStream {
             operation: self.operation.clone(),
             api_mode: self.api_mode.clone(),
             flow: self.flow.clone(),
+            waker: self.flow.clone_waker(),
             outbound_tx: self.outbound_tx.clone(),
             outbound: PollSender::new(self.outbound_tx.clone()),
             flush_waiter: None,
@@ -544,7 +621,7 @@ impl AsyncWrite for SendStream {
             return Poll::Ready(Err(io_closed()));
         }
 
-        this.flow.waker.register(cx.waker());
+        this.waker.register(cx.waker());
         let wanted_len = buf
             .len()
             .min(MAX_WRITE_CHUNK)
@@ -684,7 +761,7 @@ impl AsyncWrite for SendStream {
 
 impl Drop for SendStream {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.finished) != 1 {
+        if self.flow.handles.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
         self.session.remove_send_flow(self.id);
@@ -710,13 +787,52 @@ struct RecvEvent {
     fin: bool,
 }
 
+struct RecvShared {
+    max_data: AtomicU64,
+    // A closed event queue without a terminal frame means the session was lost.
+    end: OnceLock<std::result::Result<(), u64>>,
+}
+
 struct RecvState {
     stopped: bool,
     sender: mpsc::Sender<RecvEvent>,
     received: u64,
-    max_data: Arc<AtomicU64>,
+    shared: Arc<RecvShared>,
 }
 
+impl RecvState {
+    fn receive(&mut self, data: Bytes, fin: bool) -> std::result::Result<(), (u64, &'static str)> {
+        let received = self
+            .received
+            .checked_add(data.len() as u64)
+            .ok_or((2, "stream data overflow"))?;
+        if received > self.shared.max_data.load(Ordering::Acquire) {
+            return Err((2, "stream flow-control limit exceeded"));
+        }
+        self.received = received;
+        if data.is_empty() || self.stopped {
+            if fin {
+                let _ = self.shared.end.set(Ok(()));
+            }
+            return Ok(());
+        }
+        let slot = match self.sender.try_reserve() {
+            Ok(slot) => slot,
+            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => return Err((3, "receive queue full")),
+        };
+        if fin {
+            let _ = self.shared.end.set(Ok(()));
+        }
+        slot.send(RecvEvent { data, fin });
+        Ok(())
+    }
+}
+
+/// The receive direction of a logical stream.
+///
+/// Reads drain buffered bytes before reporting FIN as EOF, a peer reset as
+/// [`Error::StreamReset`], or session closure before FIN as [`Error::Closed`].
 pub struct RecvStream {
     id: StreamId,
     session: Arc<SessionInner>,
@@ -727,7 +843,7 @@ pub struct RecvStream {
     granted: u64,
     initial_window: u64,
     update_threshold: u64,
-    max_data: Arc<AtomicU64>,
+    shared: Arc<RecvShared>,
     stop_sent: AtomicBool,
 }
 
@@ -738,7 +854,7 @@ impl RecvStream {
         receiver: mpsc::Receiver<RecvEvent>,
         initial_window: u64,
         update_threshold: u64,
-        max_data: Arc<AtomicU64>,
+        shared: Arc<RecvShared>,
     ) -> Self {
         Self {
             id,
@@ -750,7 +866,7 @@ impl RecvStream {
             granted: initial_window,
             initial_window,
             update_threshold,
-            max_data,
+            shared,
             stop_sent: AtomicBool::new(false),
         }
     }
@@ -774,111 +890,69 @@ impl RecvStream {
             return;
         }
         self.granted = target;
-        self.max_data.store(target, Ordering::Release);
+        self.shared.max_data.store(target, Ordering::Release);
         self.session.queue_credit(self.id, target);
     }
 
-    pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
-        if buf.is_empty() {
-            return Ok(Some(0));
-        }
-        if self.pending.is_empty() {
-            if self.finished {
-                return Ok(None);
-            }
-            if let Some(chunk) = self.read_chunk_internal().await? {
-                self.pending = chunk;
-            } else {
-                return Ok(None);
+    fn poll_fill_pending(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        if !self.finished && self.pending.is_empty() {
+            match std::task::ready!(self.receiver.poll_recv(cx)) {
+                Some(event) => {
+                    self.finished = event.fin;
+                    self.pending = event.data;
+                }
+                None => self.finished = true,
             }
         }
-        let amt = buf.len().min(self.pending.len());
-        buf[..amt].copy_from_slice(&self.pending[..amt]);
-        self.pending = self.pending.slice(amt..);
-        self.on_bytes_consumed(amt);
-        Ok(Some(amt))
+        if self.finished && self.pending.is_empty() {
+            return Poll::Ready(match self.shared.end.get() {
+                Some(Ok(())) => Ok(()),
+                Some(Err(code)) => Err(Error::StreamReset(*code)),
+                None => Err(Error::Closed),
+            });
+        }
+        Poll::Ready(Ok(()))
     }
 
+    /// Read into the slice, returning `None` after the peer's FIN.
+    pub async fn read(&mut self, mut buf: &mut [u8]) -> Result<Option<usize>> {
+        self.read_buf(&mut buf).await
+    }
+
+    /// Append received bytes to the buffer, returning `None` after the peer's FIN.
     pub async fn read_buf<B: BufMut>(&mut self, buf: &mut B) -> Result<Option<usize>> {
         if buf.remaining_mut() == 0 {
             return Ok(Some(0));
         }
+        poll_fn(|cx| self.poll_fill_pending(cx)).await?;
         if self.pending.is_empty() {
-            if self.finished {
-                return Ok(None);
-            }
-            if let Some(chunk) = self.read_chunk_internal().await? {
-                self.pending = chunk;
-            } else {
-                return Ok(None);
-            }
+            return Ok(None);
         }
-
-        let amt = self.pending.len().min(buf.remaining_mut());
-        buf.put_slice(&self.pending[..amt]);
-        self.pending = self.pending.slice(amt..);
-        self.on_bytes_consumed(amt);
-        Ok(Some(amt))
+        let n = buf.remaining_mut().min(self.pending.len());
+        buf.put_slice(&self.pending[..n]);
+        self.pending.advance(n);
+        self.on_bytes_consumed(n);
+        Ok(Some(n))
     }
 
-    async fn read_chunk_internal(&mut self) -> Result<Option<Bytes>> {
-        match self.receiver.recv().await {
-            Some(event) => {
-                if event.fin {
-                    self.finished = true;
-                }
-                if event.data.is_empty() && event.fin {
-                    Ok(None)
-                } else {
-                    Ok(Some(event.data))
-                }
-            }
-            None => {
-                self.finished = true;
-                Ok(None)
-            }
-        }
-    }
-
+    /// Read up to `max` bytes, returning `None` after the peer's FIN.
+    /// A zero maximum is an error.
     pub async fn read_chunk(&mut self, max: usize) -> Result<Option<Bytes>> {
         if max == 0 {
             return Err(Error::Protocol(
                 "read_chunk max must be greater than zero".into(),
             ));
         }
-        if !self.pending.is_empty() {
-            let amount = self.pending.len().min(max);
-            let chunk = self.pending.split_to(amount);
-            self.on_bytes_consumed(chunk.len());
-            return Ok(Some(chunk));
-        }
-        if self.finished {
+        poll_fn(|cx| self.poll_fill_pending(cx)).await?;
+        if self.pending.is_empty() {
             return Ok(None);
         }
-        match self.receiver.recv().await {
-            Some(mut event) => {
-                if event.fin {
-                    self.finished = true;
-                }
-                if event.data.is_empty() && event.fin {
-                    Ok(None)
-                } else if event.data.len() > max {
-                    let chunk = event.data.split_to(max);
-                    self.pending = event.data;
-                    self.on_bytes_consumed(chunk.len());
-                    Ok(Some(chunk))
-                } else {
-                    self.on_bytes_consumed(event.data.len());
-                    Ok(Some(event.data))
-                }
-            }
-            None => {
-                self.finished = true;
-                Ok(None)
-            }
-        }
+        let chunk = self.pending.split_to(max.min(self.pending.len()));
+        self.on_bytes_consumed(chunk.len());
+        Ok(Some(chunk))
     }
 
+    /// Ask the peer to stop sending with the supplied application error code.
     pub async fn stop(&self, code: u64) -> Result<()> {
         self.session
             .complete_or_abort(async {
@@ -897,8 +971,9 @@ impl RecvStream {
             .await
     }
 
+    /// Return whether the reader observed FIN or an error and drained buffered bytes.
     pub fn closed(&self) -> bool {
-        self.finished
+        self.finished && self.pending.is_empty()
     }
 }
 
@@ -934,46 +1009,18 @@ impl AsyncRead for RecvStream {
             return Poll::Ready(Ok(()));
         }
 
-        if !this.pending.is_empty() {
-            let amt = this.pending.len().min(buf.remaining());
-            buf.put_slice(&this.pending[..amt]);
-            this.pending = this.pending.slice(amt..);
-            this.on_bytes_consumed(amt);
-            return Poll::Ready(Ok(()));
-        }
-
-        if this.finished {
-            return Poll::Ready(Ok(()));
-        }
-
-        loop {
-            match Pin::new(&mut this.receiver).poll_recv(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    this.finished = true;
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Some(event)) => {
-                    if event.fin {
-                        this.finished = true;
-                    }
-                    if event.data.is_empty() {
-                        if event.fin {
-                            return Poll::Ready(Ok(()));
-                        }
-                        continue;
-                    }
-
-                    let amt = event.data.len().min(buf.remaining());
-                    buf.put_slice(&event.data[..amt]);
-                    if amt < event.data.len() {
-                        this.pending = event.data.slice(amt..);
-                    }
-                    this.on_bytes_consumed(amt);
-                    return Poll::Ready(Ok(()));
-                }
-            }
-        }
+        std::task::ready!(this.poll_fill_pending(cx)).map_err(|error| {
+            let kind = match error {
+                Error::StreamReset(_) => io::ErrorKind::ConnectionReset,
+                _ => io::ErrorKind::UnexpectedEof,
+            };
+            io::Error::new(kind, error)
+        })?;
+        let n = buf.remaining().min(this.pending.len());
+        buf.put_slice(&this.pending[..n]);
+        this.pending.advance(n);
+        this.on_bytes_consumed(n);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -998,6 +1045,7 @@ pub(crate) struct SessionInner {
     next_bi: AtomicU64,
     next_peer_uni: AtomicU64,
     next_peer_bi: AtomicU64,
+    open_lock: Mutex<()>,
     closed: AtomicBool,
     shutdown_started: AtomicBool,
     peer_closed: AtomicBool,
@@ -1030,6 +1078,7 @@ impl SessionInner {
             next_bi: AtomicU64::new(0),
             next_peer_uni: AtomicU64::new(0),
             next_peer_bi: AtomicU64::new(0),
+            open_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
             shutdown_started: AtomicBool::new(false),
             peer_closed: AtomicBool::new(false),
@@ -1070,6 +1119,10 @@ impl SessionInner {
                         tungstenite::Message::Binary(data) => {
                             if data.len() > inbound.limits.max_ws_message_size {
                                 let _ = inbound.protocol_error(2, "ws message too large").await;
+                                break;
+                            }
+                            if data.is_empty() {
+                                let _ = inbound.protocol_error(1, "empty mux message").await;
                                 break;
                             }
                             let mut cursor = &data[..];
@@ -1118,6 +1171,22 @@ impl SessionInner {
                         }
                         _ => {}
                     }
+                }
+                if inbound.closed.load(Ordering::Acquire) {
+                    // Give a queued protocol close a chance to reach the socket
+                    // before task teardown cancels the writer.
+                    let (ack, flushed) = oneshot::channel();
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        if inbound
+                            .outbound_tx
+                            .send(OutboundCmd::Flush { ack })
+                            .await
+                            .is_ok()
+                        {
+                            let _ = flushed.await;
+                        }
+                    })
+                    .await;
                 }
             };
             tokio::select! { biased; _ = inbound.cancel.cancelled() => {}, _ = work => {} }
@@ -1181,7 +1250,7 @@ impl SessionInner {
                             // written after the WebSocket closing handshake starts.
                         }
                         OutboundCmd::Frame(frame) => {
-                            let encoded = frame.encode().freeze();
+                            let Ok(encoded) = frame.encode() else { break };
                             let frame_len = encoded.len();
 
                             let max_bytes = outbound
@@ -1462,53 +1531,31 @@ impl SessionInner {
                 if data.len() > self.limits.max_stream_data_per_frame {
                     return self.protocol_error(2, "stream data too large").await;
                 }
-                let tx = {
+                let result = {
                     let mut streams = self.lock_streams();
                     match streams.get_mut(&id) {
-                        None => Err("Stream data on unknown stream"),
-                        Some(state) => match state.received.checked_add(data.len() as u64) {
-                            None => Err("stream data overflow"),
-                            Some(received) if received > state.max_data.load(Ordering::Acquire) => {
-                                Err("stream flow-control limit exceeded")
-                            }
-                            Some(received) => {
-                                state.received = received;
-                                Ok((state.sender.clone(), state.stopped))
-                            }
-                        },
-                    }
-                };
-                let (tx, stopped) = match tx {
-                    Ok(tx) => tx,
-                    Err(reason) => return self.protocol_error(2, reason).await,
-                };
-                if stopped {
-                    if fin {
-                        self.remove_recv_stream(id);
-                    }
-                    return Ok(());
-                }
-                match tx.try_send(RecvEvent { data, fin }) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        return self.protocol_error(3, "receive queue full").await;
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        if fin {
-                            self.remove_recv_stream(id);
+                        None if fin && data.is_empty() && self.is_retired_direction(id, true) => {
+                            return Ok(());
                         }
-                        return Ok(());
+                        None => Err((1, "Stream data on unknown stream")),
+                        Some(state) => {
+                            let result = state.receive(data, fin);
+                            if fin && result.is_ok() {
+                                streams.remove(&id);
+                            }
+                            result
+                        }
                     }
-                }
-
-                if fin {
-                    let mut streams = self.lock_streams();
-                    streams.remove(&id);
+                };
+                if let Err((code, reason)) = result {
+                    return self.protocol_error(code, reason).await;
                 }
             }
-            Frame::ResetStream { id, .. } => {
-                let removed = { self.lock_streams().remove(&id).is_some() };
-                if !removed && !self.is_retired_direction(id, true) {
+            Frame::ResetStream { id, code } => {
+                let removed = self.lock_streams().remove(&id);
+                if let Some(state) = removed {
+                    let _ = state.shared.end.set(Err(code));
+                } else if !self.is_retired_direction(id, true) {
                     return self.protocol_error(1, "reset on unknown stream").await;
                 }
             }
@@ -1537,36 +1584,8 @@ impl SessionInner {
         self: &Arc<Self>,
         id: StreamId,
     ) -> std::result::Result<RecvStream, (u64, &'static str)> {
-        let (tx, rx) = mpsc::channel(self.limits.recv_event_queue_len);
-        let max_data = Arc::new(AtomicU64::new(self.limits.initial_stream_window as u64));
-        {
-            let mut streams = self.lock_streams();
-            if streams.len() >= self.limits.max_open_streams {
-                return Err((3, "too many open streams"));
-            }
-            if streams.contains_key(&id) {
-                return Err((1, "duplicate stream open"));
-            }
-            streams.insert(
-                id,
-                RecvState {
-                    stopped: false,
-                    sender: tx,
-                    received: 0,
-                    max_data: max_data.clone(),
-                },
-            );
-        }
-
+        let recv = self.register_recv_stream(id)?;
         let initial_window = self.limits.initial_stream_window as u64;
-        let recv = RecvStream::new(
-            id,
-            self.clone(),
-            rx,
-            initial_window,
-            self.limits.stream_window_update_threshold as u64,
-            max_data,
-        );
         self.send_frame(Frame::MaxStreamData {
             id,
             max: initial_window,
@@ -1576,29 +1595,41 @@ impl SessionInner {
         Ok(recv)
     }
 
-    pub(crate) async fn register_recv_stream(self: &Arc<Self>, id: StreamId) -> RecvStream {
-        let (tx, rx) = mpsc::channel(self.limits.recv_event_queue_len);
-        let max_data = Arc::new(AtomicU64::new(self.limits.initial_stream_window as u64));
+    fn register_recv_stream(
+        self: &Arc<Self>,
+        id: StreamId,
+    ) -> std::result::Result<RecvStream, (u64, &'static str)> {
         let mut streams = self.lock_streams();
+        if streams.len() >= self.limits.max_open_streams {
+            return Err((3, "too many open receive streams"));
+        }
+        if streams.contains_key(&id) {
+            return Err((1, "duplicate stream open"));
+        }
+        let (tx, rx) = mpsc::channel(self.limits.recv_event_queue_len);
+        let shared = Arc::new(RecvShared {
+            max_data: AtomicU64::new(self.limits.initial_stream_window as u64),
+            end: OnceLock::new(),
+        });
         streams.insert(
             id,
             RecvState {
                 stopped: false,
                 sender: tx,
                 received: 0,
-                max_data: max_data.clone(),
+                shared: shared.clone(),
             },
         );
         drop(streams);
         let initial_window = self.limits.initial_stream_window as u64;
-        RecvStream::new(
+        Ok(RecvStream::new(
             id,
             self.clone(),
             rx,
             initial_window,
             self.limits.stream_window_update_threshold as u64,
-            max_data,
-        )
+            shared,
+        ))
     }
 
     async fn send_initial_credit(&self, id: StreamId) -> Result<()> {
@@ -1898,6 +1929,7 @@ fn io_invalid_input(message: &'static str) -> io::Error {
 fn io_from_error(err: Error) -> io::Error {
     match err {
         Error::Closed => io_closed(),
+        Error::StreamReset(_) => io::Error::new(io::ErrorKind::ConnectionReset, err),
         Error::Io(error) => error,
         Error::Tls(error) | Error::Transport(error) => io::Error::other(error),
         Error::Protocol(message)
@@ -1906,6 +1938,7 @@ fn io_from_error(err: Error) -> io::Error {
         | Error::Unsupported(message)
         | Error::FrameDecode(message)
         | Error::Other(message) => io::Error::other(message),
+        other => io::Error::other(other),
     }
 }
 
@@ -1959,7 +1992,7 @@ mod tests {
             ..Limits::default()
         });
         let id = inner.next_stream_id(StreamDir::Bi).unwrap();
-        let _recv = inner.register_recv_stream(id).await;
+        let _recv = inner.register_recv_stream(id).unwrap();
         let mut rejected = false;
         for _ in 0..8 {
             if inner
@@ -1994,7 +2027,7 @@ mod tests {
             ..Limits::default()
         });
         let id = inner.next_stream_id(StreamDir::Bi).unwrap();
-        let mut recv = inner.clone().register_recv_stream(id).await;
+        let mut recv = inner.clone().register_recv_stream(id).unwrap();
         inner
             .handle_frame(Frame::Stream {
                 id,
@@ -2005,7 +2038,7 @@ mod tests {
             .unwrap();
         recv.stop(0).await.unwrap();
         assert_eq!(recv.read_chunk(4).await.unwrap().unwrap().len(), 4);
-        assert_eq!(recv.max_data.load(Ordering::Acquire), 8);
+        assert_eq!(recv.shared.max_data.load(Ordering::Acquire), 8);
         assert!(
             inner
                 .handle_frame(Frame::Stream {
@@ -2052,6 +2085,154 @@ mod tests {
         assert!(outgoing.try_recv().is_err());
     }
 
+    #[tokio::test]
+    async fn credit_wakes_each_waiting_writer_clone() {
+        use std::task::{Wake, Waker};
+
+        #[derive(Default)]
+        struct Flag(AtomicBool);
+        impl Wake for Flag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let (inner, _outgoing) = lifecycle_session(Limits::default());
+        let id = inner.next_stream_id(StreamDir::Uni).unwrap();
+        let flow = inner.register_send_flow(id, 0).await.unwrap();
+        let mut first = SendStream::new(id, inner, flow.clone());
+        let mut second = first.clone();
+        let flags: [Arc<Flag>; 2] = Default::default();
+        for (writer, flag) in [(&mut first, &flags[0]), (&mut second, &flags[1])] {
+            let waker = Waker::from(flag.clone());
+            assert!(
+                Pin::new(writer)
+                    .poll_write(&mut Context::from_waker(&waker), b"x")
+                    .is_pending()
+            );
+        }
+        flow.update_max(2);
+        assert!(flags.iter().all(|flag| flag.0.load(Ordering::Acquire)));
+    }
+
+    #[tokio::test]
+    async fn empty_fin_completes_a_full_receive_queue() {
+        let (inner, _outgoing) = lifecycle_session(Limits {
+            recv_event_queue_len: 1,
+            ..Limits::default()
+        });
+        let id = inner.next_stream_id(StreamDir::Bi).unwrap();
+        let mut recv = inner.register_recv_stream(id).unwrap();
+        inner
+            .handle_frame(Frame::Stream {
+                id,
+                data: Bytes::from_static(b"a"),
+                fin: false,
+            })
+            .await
+            .unwrap();
+        inner
+            .handle_frame(Frame::Stream {
+                id,
+                data: Bytes::new(),
+                fin: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(recv.read_chunk(1).await.unwrap().unwrap().as_ref(), b"a");
+        assert!(recv.read_chunk(1).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn buffered_reads_preserve_reset_and_session_loss() {
+        for code in [Some(VarInt::MAX.into_inner()), None] {
+            let (inner, _outgoing) = lifecycle_session(Limits {
+                recv_event_queue_len: 1,
+                ..Limits::default()
+            });
+            let id = inner.next_stream_id(StreamDir::Bi).unwrap();
+            let mut recv = inner.clone().register_recv_stream(id).unwrap();
+            inner
+                .handle_frame(Frame::Stream {
+                    id,
+                    data: Bytes::from_static(b"ab"),
+                    fin: false,
+                })
+                .await
+                .unwrap();
+            if let Some(code) = code {
+                inner
+                    .handle_frame(Frame::ResetStream { id, code })
+                    .await
+                    .unwrap();
+            }
+            inner.close_all().await;
+
+            let first = websock_mux_proto::MuxRecvStream::read_chunk(&mut recv, 1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&first[..], b"a");
+            let mut buf = BytesMut::new();
+            assert_eq!(recv.read_buf(&mut buf).await.unwrap(), Some(1));
+            assert_eq!(&buf[..], b"b");
+            assert_eq!(recv.read(&mut []).await.unwrap(), Some(0));
+            let err = recv.read_chunk(1).await.unwrap_err();
+            let io_err = AsyncReadExt::read(&mut recv, &mut [0]).await.unwrap_err();
+            match code {
+                Some(expected) => {
+                    assert!(matches!(err, Error::StreamReset(actual) if actual == expected));
+                    assert_eq!(io_err.kind(), io::ErrorKind::ConnectionReset);
+                    assert!(
+                        matches!(io_err.get_ref().unwrap().downcast_ref::<Error>(), Some(Error::StreamReset(actual)) if *actual == expected)
+                    );
+                }
+                None => {
+                    assert!(matches!(err, Error::Closed));
+                    assert_eq!(io_err.kind(), io::ErrorKind::UnexpectedEof);
+                }
+            }
+            assert!(recv.closed());
+            assert!(recv.read(&mut [0]).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn fin_survives_session_closure_with_unread_data() {
+        for separate_fin in [false, true] {
+            let (inner, _outgoing) = lifecycle_session(Limits {
+                recv_event_queue_len: 1,
+                ..Limits::default()
+            });
+            let id = inner.next_stream_id(StreamDir::Bi).unwrap();
+            let mut recv = inner.clone().register_recv_stream(id).unwrap();
+            inner
+                .handle_frame(Frame::Stream {
+                    id,
+                    data: Bytes::from_static(b"xy"),
+                    fin: !separate_fin,
+                })
+                .await
+                .unwrap();
+            if separate_fin {
+                inner
+                    .handle_frame(Frame::Stream {
+                        id,
+                        data: Bytes::new(),
+                        fin: true,
+                    })
+                    .await
+                    .unwrap();
+            }
+            inner.close_all().await;
+            let mut buf = [0; 2];
+            assert_eq!(recv.read(&mut buf).await.unwrap(), Some(2));
+            assert_eq!(&buf, b"xy");
+            assert!(recv.read_chunk(1).await.unwrap().is_none());
+            assert!(recv.closed());
+        }
+    }
+
     fn lifecycle_session(limits: Limits) -> (Arc<SessionInner>, mpsc::Receiver<OutboundCmd>) {
         let (tx, rx) = mpsc::channel(8);
         let (uni_tx, _uni_rx) = mpsc::channel(1);
@@ -2064,7 +2245,7 @@ mod tests {
     async fn stopped_receive_drains_in_flight_data_until_fin_without_new_credit() {
         let (inner, mut outgoing) = lifecycle_session(Limits::default());
         let id = inner.next_stream_id(StreamDir::Bi).unwrap();
-        let recv = inner.clone().register_recv_stream(id).await;
+        let recv = inner.clone().register_recv_stream(id).unwrap();
         inner.queue_credit(id, 128);
         drop(recv);
         assert!(
@@ -2086,7 +2267,7 @@ mod tests {
         let flow = inner.register_send_flow(id, 64).await.unwrap();
         assert!(!flow.is_closed());
         let id = inner.next_stream_id(StreamDir::Bi).unwrap();
-        let mut recv = inner.clone().register_recv_stream(id).await;
+        let mut recv = inner.clone().register_recv_stream(id).unwrap();
         inner
             .handle_frame(Frame::Stream {
                 id,
@@ -2110,7 +2291,7 @@ mod tests {
         };
         let (inner, _outgoing) = lifecycle_session(limits);
         let id = inner.next_stream_id(StreamDir::Bi).unwrap();
-        let recv = inner.clone().register_recv_stream(id).await;
+        let recv = inner.clone().register_recv_stream(id).unwrap();
         drop(recv);
         inner.queue_credit(id, 1024);
         assert!(inner.pending_credit.lock().unwrap().is_empty());
@@ -2130,7 +2311,7 @@ mod tests {
     async fn received_fin_suppresses_drop_stop_and_tolerates_crossed_terminal_frames() {
         let (inner, mut outgoing) = lifecycle_session(Limits::default());
         let id = inner.next_stream_id(StreamDir::Bi).unwrap();
-        let recv = inner.clone().register_recv_stream(id).await;
+        let recv = inner.clone().register_recv_stream(id).unwrap();
         inner
             .handle_frame(Frame::Stream {
                 id,
@@ -2223,7 +2404,7 @@ mod tests {
             .await
             .expect("register flow");
         let mut send = SendStream::new(id, inner.clone(), flow);
-        let mut recv = inner.register_recv_stream(id).await;
+        let mut recv = inner.register_recv_stream(id).unwrap();
 
         let payload = vec![b'a'; MAX_WRITE_CHUNK + 37];
         let n1 = AsyncWriteExt::write(&mut send, &payload)
@@ -2371,7 +2552,7 @@ mod tests {
             accept_bi_tx,
         ));
         let id = StreamId::new(0, false, StreamDir::Bi).expect("stream id");
-        let _recv = inner.register_recv_stream(id).await;
+        let _recv = inner.register_recv_stream(id).unwrap();
 
         for _ in 0..2 {
             inner
@@ -2436,7 +2617,7 @@ mod tests {
             accept_bi_tx,
         ));
         let id = StreamId::new(0, false, StreamDir::Bi).expect("stream id");
-        let mut recv = inner.register_recv_stream(id).await;
+        let mut recv = inner.register_recv_stream(id).unwrap();
         inner
             .handle_frame(Frame::Stream {
                 id,
@@ -2512,7 +2693,7 @@ mod phase2_tests {
         let inner = Arc::new(SessionInner::new(false, limits, tx, uni_tx, bi_tx));
         for index in 0..3 {
             let id = StreamId::new(index, false, StreamDir::Bi).unwrap();
-            let mut recv = inner.clone().register_recv_stream(id).await;
+            let mut recv = inner.clone().register_recv_stream(id).unwrap();
             inner.queue_credit(id, 128);
             assert!(
                 !inner.is_closed(),
@@ -2543,7 +2724,7 @@ mod phase2_tests {
         };
         let inner = Arc::new(SessionInner::new(false, limits, tx, uni_tx, bi_tx));
         let id = StreamId::new(0, false, StreamDir::Bi).unwrap();
-        let mut recv = inner.clone().register_recv_stream(id).await;
+        let mut recv = inner.clone().register_recv_stream(id).unwrap();
         inner
             .try_send_frame(Frame::MaxStreamData { id, max: 64 })
             .unwrap();
@@ -2592,7 +2773,7 @@ mod phase2_tests {
             let id = StreamId::new(100, false, StreamDir::Bi).unwrap();
             let flow = inner.register_send_flow(id, 64).await.unwrap();
             let send = SendStream::new(id, inner.clone(), flow);
-            let recv = inner.register_recv_stream(id).await;
+            let recv = inner.register_recv_stream(id).unwrap();
             inner
                 .try_send_frame(Frame::MaxStreamData { id, max: 64 })
                 .unwrap();

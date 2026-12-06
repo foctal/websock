@@ -34,7 +34,7 @@ mod tests {
             data: Bytes::from_static(b"hello"),
             fin: true,
         };
-        let mut buf = frame.encode();
+        let mut buf = frame.encode().unwrap();
         let decoded = Frame::decode(&mut buf).expect("decode");
         assert_eq!(frame, decoded);
     }

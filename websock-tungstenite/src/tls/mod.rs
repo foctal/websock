@@ -185,22 +185,32 @@ pub struct TlsClientConfigBuilder {
 impl TlsClientConfigBuilder {
     /// Create an insecure client config that skips certificate verification.
     pub fn new_insecure() -> Result<Self> {
-        let inner = ClientConfig::builder_with_provider(crate::crypto::default_provider())
+        let provider = crate::crypto::default_provider();
+        let inner = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| Error::Tls(Box::new(e)))?
             .dangerous()
-            .with_custom_certificate_verifier(SkipServerVerification::new())
+            .with_custom_certificate_verifier(SkipServerVerification::with_provider(provider))
             .with_no_client_auth();
         Ok(Self { inner })
     }
 
+    /// Create a client config with the bundled Mozilla trust anchors.
+    pub fn new_with_webpki_roots() -> Result<Self> {
+        Self::new_with_roots(webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect())
+    }
+
     /// Create a client config that uses the system root store.
     pub fn new_with_native_certs() -> Result<Self> {
-        let native_certs = cert::get_native_certs()?;
+        Self::new_with_roots(cert::get_native_certs()?)
+    }
+
+    /// Create a client config that trusts the supplied root certificates.
+    pub fn new_with_roots(roots: rustls::RootCertStore) -> Result<Self> {
         let inner = ClientConfig::builder_with_provider(crate::crypto::default_provider())
             .with_safe_default_protocol_versions()
-            .map_err(|e| Error::Tls(Box::new(e)))?
-            .with_root_certificates(native_certs)
+            .map_err(Error::tls)?
+            .with_root_certificates(roots)
             .with_no_client_auth();
         Ok(Self { inner })
     }

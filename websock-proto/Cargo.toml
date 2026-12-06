@@ -9,10 +9,8 @@ repository = "https://github.com/foctal/websock"
 readme = "../README.md"
 keywords = ["network", "websocket"]
 categories = ["network-programming", "web-programming"]
-license = "MIT"
+license.workspace = true
 
 [dependencies]
 bytes = { workspace = true }
 thiserror = "2"
-futures-core = { version = "0.3" }
-futures-sink = { version = "0.3" }

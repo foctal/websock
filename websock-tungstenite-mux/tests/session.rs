@@ -125,10 +125,12 @@ async fn reset_and_stop_sending_propagate_to_the_peer() {
 
         let mut reset_recv = session.accept_uni().await.expect("accept reset stream");
         let mut byte = [0_u8; 1];
-        assert_eq!(
-            reset_recv.read(&mut byte).await.expect("observe reset"),
-            None
-        );
+        assert_eq!(reset_recv.read(&mut byte).await.unwrap(), Some(1));
+        assert_eq!(&byte, b"x");
+        assert!(matches!(
+            reset_recv.read(&mut byte).await,
+            Err(websock_proto::Error::StreamReset(42))
+        ));
 
         let stop_recv = session.accept_uni().await.expect("accept stopped stream");
         stop_recv.stop(7).await.expect("send stop");
@@ -141,6 +143,7 @@ async fn reset_and_stop_sending_propagate_to_the_peer() {
         .await
         .expect("connect client");
     let reset_send = session.open_uni().await.expect("open reset stream");
+    reset_send.write_all(b"x").await.expect("send prefix");
     reset_send.reset(42).await.expect("reset stream");
 
     let stopped_send = session.open_uni().await.expect("open stopped stream");
@@ -264,8 +267,7 @@ async fn dropping_last_session_handle_closes_the_peer() {
     server_task.await.expect("server task");
 }
 
-#[tokio::test]
-#[ignore = "long-running concurrency and backpressure coverage"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_concurrent_streams_remain_bounded_under_backpressure() {
     const STREAMS: usize = 128;
     const BYTES_PER_STREAM: usize = 64 * 1024;
@@ -383,4 +385,51 @@ async fn text_mux_message_closes_the_session() {
     })
     .await
     .expect("bounded text message rejection");
+}
+
+#[tokio::test]
+async fn mux_selects_its_protocol_among_multiple_offers() {
+    let server = ServerBuilder::new()
+        .with_protocol("other")
+        .build()
+        .await
+        .unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    let client = ClientBuilder::new()
+        .with_options(websock_proto::ConnectOptions {
+            protocols: vec!["other".into(), websock_mux_proto::SUBPROTOCOL.into()],
+            ..Default::default()
+        })
+        .build();
+    let (client, server) = tokio::join!(client.connect(&url), server.accept());
+    assert!(client.is_ok() && server.is_ok());
+}
+
+#[tokio::test]
+async fn finished_send_side_still_counts_toward_receive_limit() {
+    let limits = Limits {
+        max_open_streams: 1,
+        ..Default::default()
+    };
+    let server = ServerBuilder::new().build().await.unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    let client = ClientBuilder::new().with_limits(limits).build();
+    let (client, server) = tokio::join!(client.connect(&url), server.accept());
+    let client = client.unwrap();
+    let _peer = server.unwrap();
+    let (send, _recv) = client.open_bi().await.unwrap();
+    send.finish().await.unwrap();
+    assert!(matches!(
+        client.open_bi().await,
+        Err(websock_proto::Error::Protocol(_))
+    ));
+}
+
+#[test]
+fn mux_rejects_unrepresentable_queue_capacity() {
+    let limits = Limits {
+        accept_bi_queue_len: usize::MAX,
+        ..Default::default()
+    };
+    assert!(limits.validate().is_err());
 }

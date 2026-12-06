@@ -1,14 +1,10 @@
 use futures_util::{SinkExt, StreamExt};
 use websock::{ClientBuilder, Message};
 
-//pub const DEFAULT_ECHO_URL: &str = "wss://echo.websocket.org";
-
-pub async fn run_conn_demo(url: &str, log: impl Fn(&str)) {
+pub async fn run_conn_demo(url: &str, log: impl Fn(&str)) -> websock::Result<()> {
     log("[conn demo] start");
 
-    let client = ClientBuilder::new()
-        .with_system_roots()
-        .expect("client config failed");
+    let client = ClientBuilder::new().build();
 
     log(&format!("[conn demo] Connecting to server at {url}..."));
     log(&format!(
@@ -16,25 +12,22 @@ pub async fn run_conn_demo(url: &str, log: impl Fn(&str)) {
         client.options()
     ));
 
-    let mut conn = client.connect(url).await.expect("connect failed");
+    let mut conn = client.connect(url).await?;
 
-    conn.send(Message::Text("hello from wasm".into()))
-        .await
-        .expect("send failed");
+    conn.send(Message::Text("hello from wasm".into())).await?;
 
-    let msg = conn.recv().await.expect("recv failed");
+    let msg = conn.recv().await?;
     log(&format!("[conn demo] got: {msg:?}"));
 
-    conn.close().await.expect("close failed");
+    conn.close().await?;
     log("[conn demo] done");
+    Ok(())
 }
 
-pub async fn run_split_demo(url: &str, log: impl Fn(&str)) {
+pub async fn run_split_demo(url: &str, log: impl Fn(&str)) -> websock::Result<()> {
     log("[split demo] start");
 
-    let client = ClientBuilder::new()
-        .with_system_roots()
-        .expect("client config failed");
+    let client = ClientBuilder::new().build();
 
     log(&format!("[split demo] Connecting to server at {url}..."));
     log(&format!(
@@ -42,19 +35,15 @@ pub async fn run_split_demo(url: &str, log: impl Fn(&str)) {
         client.options()
     ));
 
-    let conn = client.connect(url).await.expect("connect failed");
+    let conn = client.connect(url).await?;
     let (mut sink, mut stream) = websock::stream::split(conn);
 
     sink.send(Message::Text("hello from wasm split".into()))
-        .await
-        .expect("send failed");
+        .await?;
 
-    let msg = stream
-        .next()
-        .await
-        .expect("stream closed")
-        .expect("recv failed");
+    let msg = stream.next().await.ok_or(websock::Error::Closed)??;
 
     log(&format!("[split demo] got: {msg:?}"));
     log("[split demo] done");
+    Ok(())
 }

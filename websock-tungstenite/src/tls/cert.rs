@@ -11,10 +11,16 @@ pub fn get_native_certs() -> Result<rustls::RootCertStore> {
 
     let cert_result = rustls_native_certs::load_native_certs();
 
-    for cert in cert_result.certs {
-        let _ = root_store.add(cert);
+    root_store.add_parsable_certificates(cert_result.certs);
+    if root_store.is_empty() {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "no usable system trust anchors found: {:?}",
+                cert_result.errors
+            ),
+        )));
     }
-
     Ok(root_store)
 }
 
@@ -39,9 +45,9 @@ pub fn load_certs(cert_path: &Path) -> Result<Vec<CertificateDer<'static>>> {
 pub struct SkipServerVerification(Arc<rustls::crypto::CryptoProvider>);
 
 impl SkipServerVerification {
-    /// Create a verifier using the default ring provider.
+    /// Create a verifier using the configured default crypto provider.
     pub fn new() -> Arc<Self> {
-        Self::with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        Self::with_provider(crate::crypto::default_provider())
     }
 
     /// Create a verifier with the provided crypto provider.

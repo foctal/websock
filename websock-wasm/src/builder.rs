@@ -38,13 +38,13 @@ impl ClientBuilder {
         &self.opts
     }
 
-    /// Add a single header to the connection request.
+    /// Store a request header. Browser WebSockets ignore custom headers.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.opts.headers.push((name.into(), value.into()));
         self
     }
 
-    /// Add multiple headers to the connection request.
+    /// Store request headers. Browser WebSockets ignore custom headers.
     pub fn with_headers<I, K, V>(mut self, headers: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,

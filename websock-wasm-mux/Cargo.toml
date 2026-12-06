@@ -9,7 +9,7 @@ repository = "https://github.com/foctal/websock"
 readme = "../README.md"
 keywords = ["network", "websocket", "multiplex", "wasm"]
 categories = ["network-programming", "web-programming"]
-license = "MIT"
+license.workspace = true
 
 [dependencies]
 gloo-timers = { version = "0.3", features = ["futures"] }

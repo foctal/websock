@@ -97,10 +97,7 @@ impl ClientBuilder {
     /// Build a client configured with the system trust store.
     pub fn with_system_roots(self) -> Result<Client> {
         let config = crate::tls::TlsClientConfigBuilder::new_with_native_certs()?.build();
-        Ok(Client {
-            opts: self.opts,
-            tls: Some(Arc::new(config)),
-        })
+        Ok(self.with_tls_config(config).build())
     }
 
     /// Build a client configured with a custom certificate chain.
@@ -112,21 +109,17 @@ impl ClientBuilder {
         for cert in chain {
             roots.add(CertificateDer::from(cert)).map_err(Error::tls)?;
         }
-        let config = ClientConfig::builder_with_provider(crate::crypto::default_provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|error| websock_proto::Error::Tls(Box::new(error)))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let config = crate::tls::TlsClientConfigBuilder::new_with_roots(roots)?.build();
 
-        Ok(Client {
-            opts: self.opts,
-            tls: Some(Arc::new(config)),
-        })
+        Ok(self.with_tls_config(config).build())
     }
 
     /// Enter the "dangerous" builder that can disable certificate verification.
     pub fn dangerous(self) -> DangerousClientBuilder {
-        DangerousClientBuilder { opts: self.opts }
+        DangerousClientBuilder {
+            opts: self.opts,
+            alpn: self.alpn,
+        }
     }
 
     /// Configure ALPN with the default WebSocket protocol identifiers.
@@ -156,6 +149,7 @@ impl ClientBuilder {
         Client {
             opts: self.opts.clone(),
             tls: self.build_tls_config(),
+            alpn: self.alpn.clone(),
         }
     }
 }
@@ -165,6 +159,7 @@ impl ClientBuilder {
 pub struct Client {
     opts: ConnectOptions,
     tls: Option<Arc<ClientConfig>>,
+    alpn: Option<Vec<Vec<u8>>>,
 }
 
 impl Client {
@@ -175,23 +170,32 @@ impl Client {
 
     /// Establish a WebSocket connection using the configured TLS settings.
     pub async fn connect(&self, url: &str) -> Result<Connection> {
-        crate::connection::connect_with_tls(url, self.opts.clone(), self.tls.clone()).await
+        crate::connection::connect_configured(
+            url,
+            self.opts.clone(),
+            self.tls.clone(),
+            self.alpn.as_deref(),
+        )
+        .await
     }
 }
 
 /// Builder that can create clients with disabled certificate verification.
 pub struct DangerousClientBuilder {
     opts: ConnectOptions,
+    alpn: Option<Vec<Vec<u8>>>,
 }
 
 impl DangerousClientBuilder {
     /// Build a client that does not verify certificates (testing only).
     pub fn with_no_certificate_verification(self) -> Result<Client> {
         let config = crate::tls::TlsClientConfigBuilder::new_insecure()?.build();
-        Ok(Client {
+        Ok(ClientBuilder {
             opts: self.opts,
-            tls: Some(Arc::new(config)),
-        })
+            tls: Some(config),
+            alpn: self.alpn,
+        }
+        .build())
     }
 }
 

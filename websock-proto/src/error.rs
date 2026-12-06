@@ -11,6 +11,7 @@ pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 
 /// Errors that can occur when sending or receiving WebSocket messages.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The connection has been closed.
     #[error("connection closed")]
@@ -43,6 +44,10 @@ pub enum Error {
     /// A multiplexing frame could not be decoded.
     #[error("frame decode error: {0}")]
     FrameDecode(String),
+
+    /// The peer reset a multiplexed stream with the given application error code.
+    #[error("stream reset by peer (code {0})")]
+    StreamReset(u64),
 
     /// A multiplexing stream identifier was invalid.
     #[error("stream id error: {0}")]

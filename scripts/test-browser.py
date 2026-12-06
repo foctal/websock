@@ -45,7 +45,7 @@ def main():
     env = os.environ.copy()
     driver = env.get("CHROMEDRIVER") or shutil.which("chromedriver")
     if not driver and env.get("CHROMEWEBDRIVER"):
-        driver = str(Path(env["CHROMEWEBDRIVER"]) / "chromedriver")
+        driver = shutil.which("chromedriver", path=env["CHROMEWEBDRIVER"])
     if not driver or not Path(driver).is_file():
         raise RuntimeError("Install Chrome and a matching chromedriver; set CHROMEDRIVER if needed")
     env["CHROMEDRIVER"] = driver

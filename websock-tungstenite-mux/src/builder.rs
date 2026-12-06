@@ -97,6 +97,7 @@ impl ClientBuilder {
         Client {
             opts: self.opts.clone(),
             tls: self.build_tls_config(),
+            alpn: self.alpn.clone(),
             limits: self.limits.clone(),
         }
     }

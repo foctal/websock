@@ -9,7 +9,7 @@ repository = "https://github.com/foctal/websock"
 readme = "../README.md"
 keywords = ["network", "websocket", "multiplex"]
 categories = ["network-programming", "web-programming"]
-license = "MIT"
+license.workspace = true
 
 [dependencies]
 bytes = { workspace = true }
@@ -18,6 +18,9 @@ websock-proto = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1", features = ["io-util"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
 
 [dev-dependencies]
 criterion = "0.8"

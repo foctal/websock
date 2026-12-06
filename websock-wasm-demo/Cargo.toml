@@ -5,12 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 publish = false
-license = "MIT"
+license.workspace = true
 
 [lib]
 crate-type = ["cdylib"]
 
-[dependencies]
+[target.'cfg(all(target_arch = "wasm32", not(target_os = "wasi")))'.dependencies]
 websock = { path = "../websock" }
 websock-mux = { path = "../websock-mux" }
 wasm-bindgen = { workspace = true }

@@ -110,28 +110,36 @@ impl Frame {
     /// Return the exact encoded frame length in bytes.
     ///
     /// This is primarily useful for pre-allocating encode buffers.
-    pub fn encoded_len(&self) -> usize {
-        match self {
-            Frame::OpenUni { id } | Frame::OpenBi { id } => 1 + VarInt(id.0).size(),
-            Frame::Stream { id, data, fin } => {
-                1 + VarInt(id.0).size()
-                    + VarInt(u64::from(*fin)).size()
-                    + VarInt(data.len() as u64).size()
+    ///
+    /// Returns an error if a field exceeds the wire format's varint range.
+    pub fn encoded_len(&self) -> Result<usize, VarIntBoundsExceeded> {
+        Ok(match self {
+            Frame::OpenUni { id } | Frame::OpenBi { id } => 1 + VarInt::from_u64(id.0)?.size(),
+            Frame::Stream { id, data, .. } => {
+                1 + VarInt::from_u64(id.0)?.size()
+                    + 1
+                    + VarInt::try_from(data.len())?.size()
                     + data.len()
             }
             Frame::ResetStream { id, code } | Frame::StopSending { id, code } => {
-                1 + VarInt(id.0).size() + VarInt(*code).size()
+                1 + VarInt::from_u64(id.0)?.size() + VarInt::from_u64(*code)?.size()
             }
-            Frame::MaxStreamData { id, max } => 1 + VarInt(id.0).size() + VarInt(*max).size(),
+            Frame::MaxStreamData { id, max } => {
+                1 + VarInt::from_u64(id.0)?.size() + VarInt::from_u64(*max)?.size()
+            }
             Frame::ConnectionClose { code, reason } => {
-                1 + VarInt(*code).size() + VarInt(reason.len() as u64).size() + reason.len()
+                1 + VarInt::from_u64(*code)?.size()
+                    + VarInt::try_from(reason.len())?.size()
+                    + reason.len()
             }
-        }
+        })
     }
 
     /// Encode this frame into its canonical wire representation.
-    pub fn encode(&self) -> BytesMut {
-        let mut buf = BytesMut::with_capacity(self.encoded_len());
+    ///
+    /// Returns an error if a field exceeds the wire format's varint range.
+    pub fn encode(&self) -> Result<BytesMut, VarIntBoundsExceeded> {
+        let mut buf = BytesMut::with_capacity(self.encoded_len()?);
         match self {
             Frame::OpenUni { id } => {
                 VarInt(0).encode(&mut buf);
@@ -170,7 +178,7 @@ impl Frame {
                 buf.put_slice(reason.as_bytes());
             }
         }
-        buf
+        Ok(buf)
     }
 
     /// Decode one complete frame from the front of a byte buffer.
@@ -190,7 +198,8 @@ impl Frame {
                     1 => true,
                     value => return Err(FrameDecodeError::InvalidFin(value)),
                 };
-                let len = VarInt::decode(buf)?.into_inner() as usize;
+                let len = usize::try_from(VarInt::decode(buf)?.into_inner())
+                    .map_err(|_| FrameDecodeError::UnexpectedEnd)?;
                 if buf.remaining() < len {
                     return Err(FrameDecodeError::UnexpectedEnd);
                 }
@@ -207,7 +216,8 @@ impl Frame {
             }),
             5 => {
                 let code = VarInt::decode(buf)?.into_inner();
-                let len = VarInt::decode(buf)?.into_inner() as usize;
+                let len = usize::try_from(VarInt::decode(buf)?.into_inner())
+                    .map_err(|_| FrameDecodeError::UnexpectedEnd)?;
                 if buf.remaining() < len {
                     return Err(FrameDecodeError::UnexpectedEnd);
                 }

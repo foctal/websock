@@ -9,7 +9,7 @@ repository = "https://github.com/foctal/websock"
 readme = "../README.md"
 keywords = ["network", "websocket", "wasm"]
 categories = ["network-programming", "web-programming"]
-license = "MIT"
+license.workspace = true
 
 [dependencies]
 websock-proto = { workspace = true }

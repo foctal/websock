@@ -130,15 +130,12 @@ impl Server {
     pub async fn accept_tls(
         &self,
     ) -> Result<Connection<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>> {
-        let (stream, _addr) = self.listener.accept().await.map_err(Error::Io)?;
-
-        let tls_stream = self
+        let acceptor = self
             .acceptor
             .as_ref()
-            .ok_or_else(|| Error::Protocol("missing tls acceptor".into()))?
-            .accept(stream)
-            .await
-            .map_err(Error::tls)?;
+            .ok_or_else(|| Error::Protocol("missing tls acceptor".into()))?;
+        let (stream, _) = self.listener.accept().await.map_err(Error::Io)?;
+        let tls_stream = acceptor.accept(stream).await.map_err(Error::tls)?;
 
         let headers = Arc::clone(&self.headers);
         let protocols = Arc::clone(&self.protocols);
@@ -220,10 +217,11 @@ fn select_protocol<'a>(req: &'a Request, allowed: &HashSet<String>) -> Option<&'
     if allowed.is_empty() {
         return None;
     }
-    let header = req.headers().get(SEC_WEBSOCKET_PROTOCOL)?;
-    let header = header.to_str().ok()?;
-    header
-        .split(',')
+    req.headers()
+        .get_all(SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|header| header.split(','))
         .map(str::trim)
         .find(|candidate| allowed.contains(*candidate))
 }

@@ -3,7 +3,6 @@
 //! This server accepts mux sessions and echoes bytes over each bidirectional stream.
 
 use clap::Parser;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::path;
 use tracing::Level;
 use tracing_subscriber::FmtSubscriber;
@@ -43,11 +42,8 @@ async fn main() -> anyhow::Result<()> {
 
     match (&args.tls_cert, &args.tls_key) {
         (Some(cert_path), Some(key_path)) => {
-            let (chain, key) = load_pem_cert_and_key(cert_path, key_path)?;
-            let cfg = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(chain, key)
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            let cfg =
+                websock_mux::TlsServerConfigBuilder::new_with_cert(cert_path, key_path)?.build();
             builder = builder.with_tls_config(cfg);
             tracing::info!("TLS enabled (wss://)");
         }
@@ -62,7 +58,13 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("listening on {} ({}://{})", args.addr, scheme, args.addr);
 
     loop {
-        let session = server.accept().await?;
+        let session = match server.accept().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                tracing::warn!("accept failed: {error}");
+                continue;
+            }
+        };
         tracing::info!("accepted connection");
         tokio::spawn(async move {
             loop {
@@ -72,31 +74,29 @@ async fn main() -> anyhow::Result<()> {
                 };
                 tracing::info!("accepted bidirectional stream");
                 tokio::spawn(async move {
-                    let send = send;
-                    while let Ok(Some(chunk)) = recv.read_chunk(1024).await {
-                        let chunk_len = chunk.len();
-                        tracing::info!("Received chunk of size: {}", chunk_len);
-                        if send.write_buf(chunk).await.is_err() {
-                            break;
+                    loop {
+                        match recv.read_chunk(1024).await {
+                            Ok(Some(chunk)) => {
+                                if send.write_buf(chunk).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(None) => {
+                                let _ = send.finish().await;
+                                return;
+                            }
+                            Err(websock_mux::Error::StreamReset(code)) => {
+                                let _ = send.reset(code).await;
+                                return;
+                            }
+                            Err(error) => {
+                                tracing::warn!("stream read failed: {error}");
+                                return;
+                            }
                         }
-                        tracing::info!("Sent chunk of size: {}", chunk_len);
                     }
-                    let _ = send.finish().await;
                 });
             }
         });
     }
-}
-
-/// Load a PEM-encoded certificate chain and private key from disk.
-fn load_pem_cert_and_key(
-    cert_path: &path::Path,
-    key_path: &path::Path,
-) -> anyhow::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let chain = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
-    anyhow::ensure!(!chain.is_empty(), "could not find certificate");
-
-    let key = PrivateKeyDer::from_pem_file(key_path)?;
-
-    Ok((chain, key))
 }

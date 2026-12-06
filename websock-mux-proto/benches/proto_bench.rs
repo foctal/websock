@@ -59,17 +59,17 @@ fn bench_frame_encode(c: &mut Criterion) {
     };
 
     let mut group = c.benchmark_group("frame_encode");
-    group.throughput(Throughput::Bytes(small.encoded_len() as u64));
+    group.throughput(Throughput::Bytes(small.encoded_len().unwrap() as u64));
     group.bench_function("stream_small", |b| {
         b.iter(|| {
-            black_box(small.encode());
+            black_box(small.encode().unwrap());
         });
     });
 
-    group.throughput(Throughput::Bytes(large.encoded_len() as u64));
+    group.throughput(Throughput::Bytes(large.encoded_len().unwrap() as u64));
     group.bench_function("stream_large_64k", |b| {
         b.iter(|| {
-            black_box(large.encode());
+            black_box(large.encode().unwrap());
         });
     });
     group.finish();
@@ -83,6 +83,7 @@ fn bench_frame_decode(c: &mut Criterion) {
         fin: false,
     }
     .encode()
+    .unwrap()
     .freeze();
 
     let large = Frame::Stream {
@@ -91,6 +92,7 @@ fn bench_frame_decode(c: &mut Criterion) {
         fin: true,
     }
     .encode()
+    .unwrap()
     .freeze();
 
     let mut group = c.benchmark_group("frame_decode");

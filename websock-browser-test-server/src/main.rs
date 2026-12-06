@@ -37,7 +37,14 @@ async fn handle_websocket(
     let callback_path = Arc::clone(&path);
     let mut socket = tokio_tungstenite::accept_hdr_async(
         stream,
-        move |request: &tungstenite::handshake::server::Request, response| {
+        move |request: &tungstenite::handshake::server::Request,
+              mut response: tungstenite::handshake::server::Response| {
+            if request.uri().path() == "/other-protocol" {
+                response.headers_mut().insert(
+                    tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL,
+                    "other".parse().unwrap(),
+                );
+            }
             *callback_path
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -108,13 +115,23 @@ async fn serve_mux_endpoint() -> std::io::Result<()> {
         };
         tokio::spawn(async move {
             while let Ok((send, mut recv)) = session.accept_bi().await {
-                while let Ok(Some(chunk)) = recv.read_chunk(16 * 1024).await {
-                    if send.write_buf(chunk).await.is_err() {
-                        return;
+                loop {
+                    match recv.read_chunk(16 * 1024).await {
+                        Ok(Some(chunk)) => {
+                            if send.write_buf(chunk).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = send.finish().await;
+                            break;
+                        }
+                        Err(websock_proto::Error::StreamReset(code)) => {
+                            let _ = send.reset(code).await;
+                            break;
+                        }
+                        Err(_) => return,
                     }
-                }
-                if send.finish().await.is_err() {
-                    return;
                 }
             }
         });

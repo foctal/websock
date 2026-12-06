@@ -8,6 +8,7 @@ use tokio_tungstenite::{Connector, WebSocketStream, tungstenite};
 use tungstenite::client::IntoClientRequest;
 use websock_proto::{CloseFrame, ConnectOptions, Error, Message, Result};
 
+/// Addresses, TLS status, and subprotocol of an established connection.
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
     /// Remote peer address for the connection.
@@ -30,6 +31,15 @@ pub async fn connect_with_tls(
     url: &str,
     opts: ConnectOptions,
     tls: Option<Arc<ClientConfig>>,
+) -> Result<Connection> {
+    connect_configured(url, opts, tls, None).await
+}
+
+pub(crate) async fn connect_configured(
+    url: &str,
+    opts: ConnectOptions,
+    tls: Option<Arc<ClientConfig>>,
+    alpn: Option<&[Vec<u8>]>,
 ) -> Result<Connection> {
     opts.limits.validate()?;
     let write_buffer_size = (128 * 1024).min(opts.limits.max_write_buffer_size.saturating_sub(1));
@@ -61,7 +71,15 @@ pub async fn connect_with_tls(
         }
     }
 
-    let connector = tls.map(Connector::Rustls);
+    let connector = if tls.is_none() && req.uri().scheme_str() == Some("wss") {
+        let mut config = crate::tls::TlsClientConfigBuilder::new_with_webpki_roots()?.build();
+        if let Some(alpn) = alpn {
+            config.alpn_protocols = alpn.to_vec();
+        }
+        Some(Connector::Rustls(Arc::new(config)))
+    } else {
+        tls.map(Connector::Rustls)
+    };
     let (ws, resp) =
         tokio_tungstenite::connect_async_tls_with_config(req, Some(config), false, connector)
             .await
