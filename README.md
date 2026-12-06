@@ -73,3 +73,7 @@ return `Result`. Use `?` to propagate out-of-range values. The native async
 `VarInt::read` and `VarInt::write` methods now return `std::io::Result`.
 On native targets, `crypto::sha256` returns an error if the configured provider
 lacks a SHA-256 cipher suite.
+
+## License
+
+Licensed under either the [MIT license](https://github.com/foctal/websock/blob/main/LICENSE-MIT) or the [Apache License, Version 2.0](https://github.com/foctal/websock/blob/main/LICENSE-APACHE), at your option.

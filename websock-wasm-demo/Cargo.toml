@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 publish = false
-license = "MIT"
+license.workspace = true
 
 [lib]
 crate-type = ["cdylib"]
