@@ -65,7 +65,9 @@ pub fn start() {
         let cb = Closure::<dyn FnMut()>::new(move || {
             let url = get_url();
             spawn_local(async move {
-                echo::run_conn_demo(&url, |m| append_log(m)).await;
+                if let Err(error) = echo::run_conn_demo(&url, append_log).await {
+                    append_log(&error.to_string());
+                }
             });
         });
         btn_conn.set_onclick(Some(cb.as_ref().unchecked_ref()));
@@ -77,7 +79,9 @@ pub fn start() {
         let cb = Closure::<dyn FnMut()>::new(move || {
             let url = get_url();
             spawn_local(async move {
-                echo::run_split_demo(&url, |m| append_log(m)).await;
+                if let Err(error) = echo::run_split_demo(&url, append_log).await {
+                    append_log(&error.to_string());
+                }
             });
         });
         btn_split.set_onclick(Some(cb.as_ref().unchecked_ref()));
@@ -89,7 +93,9 @@ pub fn start() {
         let cb = Closure::<dyn FnMut()>::new(move || {
             let url = get_url();
             spawn_local(async move {
-                echo_mux::run_mux_bi_demo(&url, |m| append_log(m)).await;
+                if let Err(error) = echo_mux::run_mux_bi_demo(&url, append_log).await {
+                    append_log(&error.to_string());
+                }
             });
         });
         btn_mux_bi.set_onclick(Some(cb.as_ref().unchecked_ref()));

@@ -57,7 +57,13 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("listening on {} ({}://{})", args.addr, scheme, args.addr);
 
     loop {
-        let mut conn = server.accept().await?;
+        let mut conn = match server.accept().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                tracing::warn!("accept failed: {error}");
+                continue;
+            }
+        };
         tracing::info!("accepted connection: {:?}", conn.peer_addr());
         tokio::spawn(async move {
             while let Ok(msg) = conn.recv().await {

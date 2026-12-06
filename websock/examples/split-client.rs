@@ -68,8 +68,6 @@ fn build_client(url: &Url, args: &Args) -> anyhow::Result<Client> {
         return Ok(ClientBuilder::new().build());
     }
 
-    let is_local = is_localhost_url(url);
-
     if args.tls_disable_verify {
         tracing::warn!("disabling TLS certificate verification");
         Ok(ClientBuilder::new()
@@ -79,26 +77,8 @@ fn build_client(url: &Url, args: &Args) -> anyhow::Result<Client> {
         let chain = load_pem_certs(path)?;
         anyhow::ensure!(!chain.is_empty(), "could not find certificate");
         Ok(ClientBuilder::new().with_server_certificates(chain)?)
-    } else if is_local {
-        tracing::warn!(
-            "no --tls-cert provided and target looks local ({}); \
-             using insecure mode for quick testing (equivalent to --tls-disable-verify)",
-            url
-        );
-        Ok(ClientBuilder::new()
-            .dangerous()
-            .with_no_certificate_verification()?)
     } else {
         Ok(ClientBuilder::new().with_system_roots()?)
-    }
-}
-
-/// Determine whether a URL points to a loopback host.
-fn is_localhost_url(url: &Url) -> bool {
-    match url.host_str() {
-        Some("localhost") => true,
-        Some(host) => host == "127.0.0.1" || host == "::1",
-        None => false,
     }
 }
 
