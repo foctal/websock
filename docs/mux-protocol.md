@@ -69,9 +69,13 @@ A `Stream` frame with `fin = 1` closes only the sender's direction. Its data,
 if any, remains readable before end-of-stream is reported. The other direction
 of a bidirectional stream remains usable.
 
-`ResetStream` abruptly terminates the sender's direction. `StopSending` asks
-the peer to stop its sender direction. If that direction is still open, the
-peer closes it and replies with `ResetStream` using the supplied code. Data
+`ResetStream` abruptly terminates the sender's direction. In the Rust API,
+buffered bytes remain readable before the reader reports the reset code.
+Session closure before a terminal stream frame is a read error.
+
+`StopSending` asks the peer to stop its sender direction. If that direction is
+still open, the peer closes it and replies with `ResetStream` using the supplied
+code. Data
 already in flight before this response remains subject to the original receive
 credit limit. A stopped receiver discards that data without granting new credit
 and releases its receive accounting when FIN or reset arrives.

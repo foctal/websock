@@ -1,13 +1,9 @@
-# WASM dependency compatibility fixture
+# workers-rs compatibility test
 
-This unpublished standalone workspace compiles both public WebSocket facades
-alongside workers-rs with its HTTP feature. The pinned SDK establishes a stable
-regression case for dependency resolution; update the pin and lockfile deliberately.
+This fixture compiles both facades with workers-rs 0.8.7 and its HTTP feature.
+It checks dependency resolution for `wasm32-unknown-unknown`. It requires Rust
+1.91 because of the SDK.
 
-```bash
+```sh
 cargo check --manifest-path tests/worker-compat/Cargo.toml --locked --target wasm32-unknown-unknown
 ```
-
-The fixture requires Rust 1.91 because of the SDK. The library workspace retains
-Rust 1.88. This fixture verifies a shared dependency graph and public types, not
-Cloudflare runtime support for the browser connector.
