@@ -140,7 +140,11 @@ async fn tls_client_server_round_trip() {
     let address = server.local_addr().expect("server address");
 
     let server_task = tokio::spawn(async move {
-        let mut connection = server.accept().await.expect("accept TLS connection");
+        let mut connection = server.accept_tls().await.expect("accept TLS connection");
+        assert_eq!(
+            connection.get_ref().get_ref().1.alpn_protocol(),
+            Some(b"http/1.1".as_slice())
+        );
         assert_eq!(
             connection.recv().await.expect("receive TLS message"),
             Message::Text("secure".into())
@@ -208,4 +212,32 @@ async fn received_close_frame_details_are_preserved() {
         })
     );
     server_task.await.expect("server task");
+}
+
+#[tokio::test]
+async fn tls_accept_on_plain_listener_fails_without_a_peer() {
+    let server = ServerBuilder::new().build().await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), server.accept_tls())
+        .await
+        .expect("configuration errors must precede accept");
+    assert!(matches!(result, Err(Error::Protocol(_))));
+}
+
+#[tokio::test]
+async fn split_send_reports_write_buffer_errors() {
+    let server = ServerBuilder::new().build().await.unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    let client = ClientBuilder::new()
+        .with_limits(WebSocketLimits {
+            max_write_buffer_size: 32,
+            ..Default::default()
+        })
+        .build();
+    let (client, server) = tokio::join!(client.connect(&url), server.accept());
+    let _peer = server.unwrap();
+    let (mut sink, _stream) = websock_tungstenite::stream::split(client.unwrap());
+    assert!(matches!(
+        sink.send(Message::Binary(vec![0; 32].into())).await,
+        Err(Error::Transport(_))
+    ));
 }
