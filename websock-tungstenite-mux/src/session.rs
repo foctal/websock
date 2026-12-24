@@ -2952,7 +2952,7 @@ mod phase2_tests {
         let (_send, _recv) = session.open_bi().await.unwrap();
         tokio::task::yield_now().await;
         {
-            let mut shutdown = Box::pin(session.shutdown());
+            let mut shutdown = std::pin::pin!(session.shutdown());
             assert!(
                 shutdown
                     .as_mut()
